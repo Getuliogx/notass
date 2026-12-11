@@ -50,10 +50,29 @@ async function getTwitchToken() {
 
 const avatarCache = new Map();
 
+// Plano B sem credenciais: decapi.me devolve a URL da foto como texto puro.
+async function getTwitchAvatarDecapi(username) {
+  try {
+    const res = await fetch("https://decapi.me/twitch/avatar/" + encodeURIComponent(username.toLowerCase()), { timeout: 6000 });
+    const txt = (await res.text()).trim();
+    if (res.ok && txt.startsWith("http")) return txt;
+    console.warn("[Twitch avatar/decapi] resposta:", txt.slice(0, 120));
+  } catch (e) { console.error("[Twitch avatar/decapi] erro:", e.message); }
+  return null;
+}
+
 async function getTwitchAvatar(username) {
   if (!username) return null;
   const ck = "twitch:" + username.toLowerCase();
   if (avatarCache.has(ck)) return avatarCache.get(ck);
+  const viaApi = await getTwitchAvatarHelix(username);
+  if (viaApi) { avatarCache.set(ck, viaApi); return viaApi; }
+  const viaDecapi = await getTwitchAvatarDecapi(username);
+  if (viaDecapi) avatarCache.set(ck, viaDecapi);
+  return viaDecapi;
+}
+
+async function getTwitchAvatarHelix(username) {
   try {
     const token = await getTwitchToken();
     if (!token) { console.error("[Twitch avatar] SEM TOKEN - confira CLIENT_ID/SECRET"); return null; }
@@ -62,7 +81,6 @@ async function getTwitchAvatar(username) {
     });
     const data = await res.json();
     if (data.data && data.data[0] && data.data[0].profile_image_url) {
-      avatarCache.set(ck, data.data[0].profile_image_url);
       return data.data[0].profile_image_url;
     }
     console.warn("[Twitch avatar] sem foto para", username, "| HTTP", res.status, JSON.stringify(data).slice(0, 200));
