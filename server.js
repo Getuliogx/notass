@@ -3,10 +3,14 @@ const cors = require("cors");
 const http = require("http");
 const WebSocket = require("ws");
 const fetch = require("node-fetch");
+const crypto = require("crypto");
 
 const app = express();
 app.use(cors());
-app.use(express.json());
+app.use(express.json({
+  // O corpo original é necessário para validar a assinatura dos webhooks oficiais da Kick.
+  verify: (req, res, buffer) => { req.rawBody = Buffer.from(buffer); }
+}));
 
 const server = http.createServer(app);
 const wss = new WebSocket.Server({ server });
@@ -138,6 +142,82 @@ function makeFallbackAvatar(name) {
   return "https://ui-avatars.com/api/?name=" + encodeURIComponent(name || "?") + "&background=8b5cf6&color=fff&size=128&bold=true&rounded=true";
 }
 
+// As plataformas podem enviar o avatar como URL simples ou dentro de objetos
+// com nomes de propriedades diferentes. Esta função normaliza esses formatos.
+function extractAvatar(value, depth = 0) {
+  if (depth > 5 || value == null) return null;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = extractAvatar(item, depth + 1);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (typeof value === "string") {
+    const candidate = value.trim();
+    if (!candidate) return null;
+    if (/^https?:\/\//i.test(candidate)) return candidate;
+    if (candidate.startsWith("//")) return "https:" + candidate;
+    return candidate;
+  }
+  if (typeof value !== "object") return null;
+
+  const keys = [
+    "profile_picture", "profilePicture", "profile_pic", "profilePic",
+    "profile_image_url", "profileImageUrl", "profile_image", "profileImage",
+    "avatar_url", "avatarUrl", "avatar", "photo_url", "photoUrl", "photo",
+    "image_url", "imageUrl", "picture", "image", "src", "url", "href",
+    "large", "original", "medium", "thumbnail"
+  ];
+  for (const key of keys) {
+    if (value[key] != null) {
+      const found = extractAvatar(value[key], depth + 1);
+      if (found) return found;
+    }
+  }
+  // Algumas respostas encapsulam o autor dentro de user/data/author.
+  for (const key of ["user", "data", "author", "sender", "identity", "images", "profile", "userData", "profileData", "account", "message"]) {
+    if (value[key] != null) {
+      const found = extractAvatar(value[key], depth + 1);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+function normalizeAvatar(value, platform) {
+  const raw = extractAvatar(value);
+  if (!raw) return null;
+  if (/^https?:\/\//i.test(raw)) return raw;
+  if (raw.startsWith("//")) return "https:" + raw;
+  if (raw.startsWith("data:image/")) return raw;
+  if (raw.startsWith("/")) {
+    if (platform === "cinefy") return "https://cinefy.gg" + raw;
+    return null;
+  }
+  // O endpoint de avatar do Cinefy também aceita o identificador sem URL.
+  if (platform === "cinefy") {
+    return "https://cdn.cinefy.gg/avatars/" + encodeURIComponent(raw);
+  }
+  return null;
+}
+
+function addAvatarAliases(rating, avatar) {
+  // Mantém o nome antigo e publica aliases para widgets que usam convenções
+  // diferentes para o mesmo campo.
+  rating.avatar = avatar;
+  rating.avatarUrl = avatar;
+  rating.profilePicture = avatar;
+  rating.profile_picture = avatar;
+  rating.profile_pic = avatar;
+  rating.profilePic = avatar;
+  rating.profileImage = avatar;
+  rating.profileImageUrl = avatar;
+  rating.profile_image_url = avatar;
+  rating.avatar_url = avatar;
+  return rating;
+}
+
 function normalizeRatingKey(value) {
   return String(value || "")
     .normalize("NFKC")
@@ -187,14 +267,13 @@ async function addRating(username, displayName, score, avatar, platform) {
   keys.forEach(key => pendingRatingKeys.add(key));
 
   try {
-    let finalAvatar = avatar;
-    if (!(typeof finalAvatar === "string" && finalAvatar.startsWith("http")) &&
-        platform === "twitch") {
-      finalAvatar = await getTwitchAvatar(username);
+    let finalAvatar = normalizeAvatar(avatar, platform);
+    // Twitch possui endpoint oficial para procurar a foto pelo login mesmo
+    // quando o evento de chat não inclui a URL.
+    if (!finalAvatar && platform === "twitch") {
+      finalAvatar = normalizeAvatar(await getTwitchAvatar(username), "twitch");
     }
-    if (!(typeof finalAvatar === "string" && finalAvatar.startsWith("http"))) {
-      finalAvatar = makeFallbackAvatar(displayName || username);
-    }
+    if (!finalAvatar) finalAvatar = makeFallbackAvatar(displayName || username);
 
     // Reconfere após a busca de avatar, pois o estado pode ter mudado durante o await.
     const duplicateAfterWait = currentMovie.ratings.some(r => {
@@ -208,14 +287,14 @@ async function addRating(username, displayName, score, avatar, platform) {
       return;
     }
 
-    currentMovie.ratings.push({
+    const rating = {
       username,
       displayName: displayName || username,
-      avatar: finalAvatar,
       score: Number(score),
       platform: platform || "unknown",
       time: Date.now()
-    });
+    };
+    currentMovie.ratings.push(addAvatarAliases(rating, finalAvatar));
 
     currentMovie.ratings.sort((a, b) => b.score - a.score);
     broadcast({ type: "state", movie: currentMovie });
@@ -248,15 +327,12 @@ let cinefySeen = new Set();
 async function handleCinefyThread(t) {
   const text = String(t.content || "").trim();
   if (!text) return;
-  const author = t.author || {};
-  const username = String(author.slug || author.username || "").trim().toLowerCase();
-  const displayName = String(author.displayName || author.username || username).trim();
+  const author = t.author || t.user || t.sender || t.userInfo || t.user_info || t.account || t.createdBy || t.created_by || {};
+  const username = String(author.slug || author.username || author.login || author.name || author.userName || author.user_name || "").trim().toLowerCase();
+  const displayName = String(author.displayName || author.display_name || author.username || author.userName || author.name || username).trim();
   if (!username) return;
 
-  let avatar = null;
-  if (typeof author.avatar === "string" && author.avatar) {
-    avatar = author.avatar.startsWith("http") ? author.avatar : "https://cdn.cinefy.gg/avatars/" + encodeURIComponent(author.avatar);
-  }
+  const avatar = normalizeAvatar(author, "cinefy") || normalizeAvatar(t, "cinefy");
 
   const lower = text.toLowerCase();
   let score = null;
@@ -490,8 +566,9 @@ function connectKick() {
         const sender = data.sender || data.user || data.author || nestedMessage?.sender || nestedMessage?.user || {};
         const username = String(sender.username || sender.slug || sender.name || sender.login || sender.user_name || sender.identity?.username || "").trim().toLowerCase();
         const displayName = String(sender.display_name || sender.displayName || sender.username || sender.name || sender.identity?.username || username).trim();
-        let avatar = sender.profile_picture || sender.profile_pic || sender.profilePicture || sender.avatar || sender.avatar_url || sender.identity?.avatar || null;
-        if (avatar && typeof avatar === "object") avatar = avatar.url || avatar.src || avatar.href || null;
+        // O Pusher antigo da Kick normalmente não inclui foto do remetente;
+        // se vier em algum dos formatos conhecidos, preservamos a URL.
+        const avatar = normalizeAvatar(sender, "kick") || normalizeAvatar(data, "kick");
         if (!text || !username) return;
 
         const lower = text.toLowerCase();
@@ -530,6 +607,89 @@ function connectKick() {
     kickReconnectTimer = setTimeout(connectKick, 10000);
   });
 }
+
+// Webhook oficial da Kick. Diferentemente do Pusher antigo, o evento
+// chat.message.sent inclui sender.profile_picture. Configure no painel da Kick
+// o endpoint público https://SEU-DOMINIO/kick/webhook e assine esse evento.
+let kickPublicKeyCache = null;
+let kickPublicKeyExpires = 0;
+const kickWebhookSeen = new Map();
+
+async function getKickWebhookPublicKey() {
+  if (kickPublicKeyCache && Date.now() < kickPublicKeyExpires) return kickPublicKeyCache;
+  const response = await fetch("https://api.kick.com/public/v1/public-key", { timeout: 10000 });
+  if (!response.ok) throw new Error("Kick public-key HTTP " + response.status);
+  const raw = await response.text();
+  let key = raw.trim();
+  try {
+    const parsed = JSON.parse(raw);
+    key = parsed.public_key || parsed.publicKey || parsed.key || parsed.data?.public_key || key;
+  } catch (_) {}
+  if (!key.includes("BEGIN PUBLIC KEY")) {
+    const compact = key.replace(/\s+/g, "");
+    if (!compact) throw new Error("A Kick não retornou uma chave pública válida");
+    key = "-----BEGIN PUBLIC KEY-----\n" + compact.match(/.{1,64}/g).join("\n") + "\n-----END PUBLIC KEY-----";
+  }
+  kickPublicKeyCache = key;
+  kickPublicKeyExpires = Date.now() + 6 * 60 * 60 * 1000;
+  return key;
+}
+
+async function verifyKickWebhook(req) {
+  const messageId = req.get("Kick-Event-Message-Id");
+  const timestamp = req.get("Kick-Event-Message-Timestamp");
+  const signature = req.get("Kick-Event-Signature");
+  if (!messageId || !timestamp || !signature || !req.rawBody) return false;
+  const sentAt = Date.parse(timestamp);
+  if (!Number.isFinite(sentAt) || Math.abs(Date.now() - sentAt) > 5 * 60 * 1000) return false;
+  const signedPayload = Buffer.concat([
+    Buffer.from(messageId + "." + timestamp + ".", "utf8"),
+    req.rawBody
+  ]);
+  const verifier = crypto.createVerify("RSA-SHA256");
+  verifier.update(signedPayload);
+  verifier.end();
+  const publicKey = await getKickWebhookPublicKey();
+  return verifier.verify(publicKey, signature, "base64");
+}
+
+function parseRatingText(value) {
+  const text = String(value || "").trim().toLowerCase();
+  if (/^\d+(\.\d+)?$/.test(text)) return Number(text);
+  const match = text.match(/^!(?:nota|n)\s*(\d+(?:\.\d+)?)$/);
+  return match ? Number(match[1]) : null;
+}
+
+app.post("/kick/webhook", async (req, res) => {
+  try {
+    if (!(await verifyKickWebhook(req))) {
+      return res.status(401).send("Assinatura Kick inválida");
+    }
+    const messageId = req.get("Kick-Event-Message-Id");
+    if (kickWebhookSeen.has(messageId)) return res.status(200).send("Evento repetido");
+    kickWebhookSeen.set(messageId, Date.now());
+    if (kickWebhookSeen.size > 5000) {
+      const cutoff = Date.now() - 10 * 60 * 1000;
+      for (const [id, time] of kickWebhookSeen) if (time < cutoff) kickWebhookSeen.delete(id);
+    }
+
+    const eventType = req.get("Kick-Event-Type");
+    if (eventType !== "chat.message.sent") return res.status(200).send("Evento ignorado");
+    const body = req.body || {};
+    const sender = body.sender || {};
+    const username = String(sender.username || sender.channel_slug || sender.slug || "").trim().toLowerCase();
+    const displayName = String(sender.username || sender.name || username).trim();
+    const score = parseRatingText(body.content);
+    const avatar = normalizeAvatar(sender, "kick");
+    if (username && score !== null && Number.isFinite(score) && score >= 0 && score <= 10) {
+      await addRating(username, displayName, score, avatar, "kick");
+    }
+    return res.status(200).send("OK");
+  } catch (error) {
+    console.error("[Kick webhook]", error.message);
+    return res.status(500).send("Erro ao processar webhook");
+  }
+});
 
 app.post("/game-ended", (req, res) => {
   const title = req.body.title;
@@ -859,5 +1019,10 @@ app.get("/painel", (req, res) => {
 server.listen(PORT, () => {
   console.log("Backend online porta", PORT);
   connectCinefy();
-  connectKick();
+  const kickChatSource = String(process.env.KICK_CHAT_SOURCE || "pusher").toLowerCase();
+  if (kickChatSource === "webhook") {
+    console.log("[Kick] Modo webhook oficial ativo em POST /kick/webhook (configure chat.message.sent no painel de desenvolvedor Kick).");
+  } else {
+    connectKick();
+  }
 });
