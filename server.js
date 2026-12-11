@@ -15,7 +15,7 @@ const TMDB_API_KEY = "b095ccbbb185d27703d007ae0ded5f7d";
 // RAWG API key fornecida pelo usuário para pesquisa de jogos.
 const RAWG_API_KEY = "76ba8a32afc241e7b3d0dc9acd4bb7b8";
 const TWITCH_CLIENT_ID = "sah4oubx3irkbvh6m4jf28s2mefx46";
-const TWITCH_CLIENT_SECRET = "k271wxor46h79d66wohz47v85mxdhg";
+const TWITCH_CLIENT_SECRET = "nhu3b3c95xbopz5nuw0hgj8n92ook1";
 const CINEFY_CHANNEL_ID = "d81e634a-3ab1-4217-bf35-94e8d3c5250a";
 // Kick: chave atual com fallback para a chave pública anterior.
 const KICK_PUSHER_KEYS = ["34bf7a0ff419a2a775b9", "32cbd69e4b950bf97679"];
